@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>Checkout - PayGate</title>
+<style>
+body{font-family:sans-serif;max-width:420px;margin:60px auto;padding:0 20px;background:#f5f5f5}
+.card{background:#fff;padding:30px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+h2{margin-top:0}
+label{display:block;margin-top:14px;font-size:14px;font-weight:600}
+input{width:100%;padding:10px;margin-top:4px;border:1px solid #ccc;border-radius:4px;box-sizing:border-box}
+button{width:100%;padding:12px;margin-top:20px;background:#333;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:15px}
+button:hover{background:#555}
+.amount{font-size:32px;font-weight:700;text-align:center;margin:10px 0}
+.merchant-name{text-align:center;color:#666;font-size:14px}
+.success{color:#155724;background:#d4edda;padding:12px;border-radius:4px;text-align:center;margin-top:16px}
+.fail{color:#721c24;background:#f8d7da;padding:12px;border-radius:4px;text-align:center;margin-top:16px}
+.test-cards{margin-top:20px;font-size:12px;color:#666}
+.test-cards code{background:#f0f0f0;padding:2px 4px;border-radius:2px}
+</style>
+</head>
+<body>
+<div class="card">
+  <p class="merchant-name">{{ merchant["name"] }}</p>
+  <div class="amount">${{ "%.2f"|format(pi["amount"] / 100) }} {{ pi["currency"]|upper }}</div>
+  {% if pi["description"] %}<p style="text-align:center;color:#666">{{ pi["description"] }}</p>{% endif %}
+
+  {% if result %}
+    {% if "successful" in result %}
+      <div class="success">{{ result }}</div>
+    {% else %}
+      <div class="fail">{{ result }}</div>
+    {% endif %}
+  {% endif %}
+
+  {% if pi["status"] in ("requires_payment_method", "requires_confirmation") %}
+  <form method="POST">
+    <label>Card Number</label>
+    <input name="card_number" placeholder="4242 4242 4242 4242" required maxlength="19">
+    <label>Expiry</label>
+    <input name="expiry" placeholder="MM/YY" required maxlength="5">
+    <label>CVC</label>
+    <input name="cvc" placeholder="123" required maxlength="4">
+    <button type="submit">Pay ${{ "%.2f"|format(pi["amount"] / 100) }}</button>
+  </form>
+  <div class="test-cards">
+    <p><strong>Test cards:</strong></p>
+    <p><code>4242424242424242</code> - Success (Visa)</p>
+    <p><code>4000000000000002</code> - Decline (Visa)</p>
+    <p><code>5555555555554444</code> - Success (Mastercard)</p>
+  </div>
+  {% elif pi["status"] == "succeeded" %}
+    <div class="success">Payment complete.</div>
+  {% endif %}
+</div>
+<p style="text-align:center;color:#999;font-size:12px;margin-top:20px">Powered by PayGate</p>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head><title>Register - PayGate</title>
+<style>
+body{font-family:sans-serif;max-width:420px;margin:60px auto;padding:0 20px;background:#f5f5f5}
+h1{text-align:center}
+form{background:#fff;padding:30px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+label{display:block;margin-top:14px;font-size:14px;font-weight:600}
+input{width:100%;padding:10px;margin-top:4px;border:1px solid #ccc;border-radius:4px;box-sizing:border-box}
+button{width:100%;padding:12px;margin-top:20px;background:#333;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:15px}
+button:hover{background:#555}
+.error{color:#c00;margin-top:10px;font-size:14px}
+a{display:block;text-align:center;margin-top:16px;color:#333}
+</style>
+</head>
+<body>
+<h1>PayGate</h1>
+<form method="POST">
+  <h2>Create Account</h2>
+  <label>Business Name</label>
+  <input name="name" required>
+  <label>Email</label>
+  <input name="email" type="email" required>
+  <label>Password</label>
+  <input name="password" type="password" required minlength="6">
+  <button type="submit">Register</button>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+</form>
+<a href="/login">Already have an account? Log in</a>
+</body>
+</html>

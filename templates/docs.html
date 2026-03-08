@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html>
+<head><title>API Docs - PayGate</title>
+<style>
+body{font-family:sans-serif;max-width:860px;margin:0 auto;padding:20px 20px 80px;background:#f5f5f5;color:#222}
+h1{border-bottom:2px solid #333;padding-bottom:10px}
+h2{margin-top:40px;border-bottom:1px solid #ddd;padding-bottom:6px}
+h3{margin-top:28px;color:#333}
+.method{display:inline-block;padding:3px 8px;border-radius:4px;font-size:13px;font-weight:700;margin-right:6px;font-family:monospace}
+.get{background:#61affe;color:#fff}
+.post{background:#49cc90;color:#fff}
+.url{font-family:monospace;font-size:15px;font-weight:600}
+pre{background:#1e1e1e;color:#d4d4d4;padding:16px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
+code{background:#e8e8e8;padding:2px 5px;border-radius:3px;font-size:13px}
+.param-table{width:100%;border-collapse:collapse;margin:10px 0 20px}
+.param-table th{text-align:left;font-size:12px;text-transform:uppercase;color:#666;padding:6px 8px;border-bottom:2px solid #ddd}
+.param-table td{padding:8px;border-bottom:1px solid #eee;font-size:14px}
+.param-table td:first-child{font-family:monospace;font-weight:600;white-space:nowrap}
+.required{color:#c00;font-size:11px;font-weight:700}
+.optional{color:#888;font-size:11px}
+.card{background:#fff;padding:20px 24px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
+nav{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
+nav a{color:#333;text-decoration:none;font-weight:600}
+.toc{background:#fff;padding:16px 24px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:24px}
+.toc ul{margin:6px 0;padding-left:20px}
+.toc li{margin:4px 0}
+.toc a{color:#333;text-decoration:none}
+.toc a:hover{text-decoration:underline}
+.badge{display:inline-block;padding:2px 6px;border-radius:3px;font-size:11px;font-weight:600}
+.badge-green{background:#d4edda;color:#155724}
+.badge-red{background:#f8d7da;color:#721c24}
+.badge-yellow{background:#fff3cd;color:#856404}
+.badge-blue{background:#cce5ff;color:#004085}
+</style>
+</head>
+<body>
+
+<nav>
+  <a href="/">PayGate</a>
+  <span><a href="/dashboard">Dashboard</a> | <a href="/docs">Docs</a></span>
+</nav>
+
+<h1>PayGate API Reference</h1>
+<p>Base URL: <code>http://localhost:5000</code></p>
+
+<div class="card">
+<h3>Authentication</h3>
+<p>All API requests require a Bearer token in the <code>Authorization</code> header.</p>
+<pre>Authorization: Bearer sk_test_your_api_key_here</pre>
+<p>Get your API keys from the <a href="/dashboard">Dashboard</a> after registering.</p>
+<p>Keys prefixed with <code>sk_live_</code> are for production. Keys prefixed with <code>sk_test_</code> are for testing.</p>
+</div>
+
+<div class="toc">
+<strong>Endpoints</strong>
+<ul>
+  <li><a href="#charges">Charges</a> &mdash; Create, retrieve, list</li>
+  <li><a href="#refunds">Refunds</a> &mdash; Create, list</li>
+  <li><a href="#payment-intents">Payment Intents</a> &mdash; Create, confirm, retrieve</li>
+  <li><a href="#customers">Customers</a> &mdash; Create, list</li>
+  <li><a href="#balance">Balance</a> &mdash; Get account balance</li>
+  <li><a href="#events">Events</a> &mdash; List webhook events</li>
+  <li><a href="#checkout">Hosted Checkout</a> &mdash; Redirect customers to pay</li>
+  <li><a href="#test-cards">Test Cards</a></li>
+  <li><a href="#errors">Errors</a></li>
+</ul>
+</div>
+
+<!-- ============ CHARGES ============ -->
+<h2 id="charges">Charges</h2>
+
+<div class="card">
+<h3><span class="method post">POST</span> <span class="url">/v1/charges</span></h3>
+<p>Create a new charge. The card is processed immediately.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>amount</td><td>integer</td><td><span class="required">REQUIRED</span></td><td>Amount in cents (e.g. 2500 = $25.00)</td></tr>
+<tr><td>currency</td><td>string</td><td><span class="optional">optional</span></td><td>3-letter currency code. Default: <code>usd</code></td></tr>
+<tr><td>source</td><td>object</td><td><span class="optional">optional</span></td><td>Card details: <code>{"number": "4242..."}</code></td></tr>
+<tr><td>description</td><td>string</td><td><span class="optional">optional</span></td><td>Description of the charge</td></tr>
+<tr><td>customer</td><td>string</td><td><span class="optional">optional</span></td><td>Customer ID (e.g. <code>cus_xxx</code>)</td></tr>
+<tr><td>metadata</td><td>object</td><td><span class="optional">optional</span></td><td>Key-value metadata</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/charges \
+  -H "Authorization: Bearer sk_test_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "amount": 2500,
+    "currency": "usd",
+    "source": {"number": "4242424242424242"},
+    "description": "Order #1234"
+  }'</pre>
+<p><strong>Response (201):</strong></p>
+<pre>{
+  "id": "ch_abc123...",
+  "amount": 2500,
+  "currency": "usd",
+  "status": "succeeded",
+  "card_brand": "visa",
+  "card_last4": "4242",
+  "description": "Order #1234",
+  "refunded_amount": 0,
+  "created_at": 1700000000.0
+}</pre>
+</div>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/charges</span></h3>
+<p>List all charges for your account, newest first.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>limit</td><td>integer</td><td><span class="optional">query</span></td><td>Max results (1-100, default 25)</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/charges?limit=10 \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+<p><strong>Response:</strong> <code>{"data": [...], "count": 10}</code></p>
+</div>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/charges/:id</span></h3>
+<p>Retrieve a single charge by ID.</p>
+<pre>curl http://localhost:5000/v1/charges/ch_abc123 \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+</div>
+
+<!-- ============ REFUNDS ============ -->
+<h2 id="refunds">Refunds</h2>
+
+<div class="card">
+<h3><span class="method post">POST</span> <span class="url">/v1/refunds</span></h3>
+<p>Refund a charge (full or partial). Only succeeded charges can be refunded.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>charge</td><td>string</td><td><span class="required">REQUIRED</span></td><td>The charge ID to refund</td></tr>
+<tr><td>amount</td><td>integer</td><td><span class="optional">optional</span></td><td>Amount in cents. Omit for full refund</td></tr>
+<tr><td>reason</td><td>string</td><td><span class="optional">optional</span></td><td>Reason for refund</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/refunds \
+  -H "Authorization: Bearer sk_test_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "charge": "ch_abc123",
+    "amount": 500,
+    "reason": "Customer request"
+  }'</pre>
+<p><strong>Response (201):</strong></p>
+<pre>{
+  "id": "re_xyz789...",
+  "charge_id": "ch_abc123",
+  "amount": 500,
+  "reason": "Customer request",
+  "status": "succeeded",
+  "created_at": 1700000000.0
+}</pre>
+</div>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/refunds</span></h3>
+<p>List all refunds for your account.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>limit</td><td>integer</td><td><span class="optional">query</span></td><td>Max results (1-100, default 25)</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/refunds \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+</div>
+
+<!-- ============ PAYMENT INTENTS ============ -->
+<h2 id="payment-intents">Payment Intents</h2>
+
+<div class="card">
+<h3><span class="method post">POST</span> <span class="url">/v1/payment_intents</span></h3>
+<p>Create a payment intent. Use this for the two-step flow: create intent, then confirm (or redirect to hosted checkout).</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>amount</td><td>integer</td><td><span class="required">REQUIRED</span></td><td>Amount in cents</td></tr>
+<tr><td>currency</td><td>string</td><td><span class="optional">optional</span></td><td>Default: <code>usd</code></td></tr>
+<tr><td>description</td><td>string</td><td><span class="optional">optional</span></td><td>Description shown on checkout</td></tr>
+<tr><td>customer</td><td>string</td><td><span class="optional">optional</span></td><td>Customer ID</td></tr>
+<tr><td>metadata</td><td>object</td><td><span class="optional">optional</span></td><td>Key-value metadata</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/payment_intents \
+  -H "Authorization: Bearer sk_test_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": 4999, "description": "Pro Plan"}'</pre>
+<p><strong>Response (201):</strong></p>
+<pre>{
+  "id": "pi_def456...",
+  "amount": 4999,
+  "currency": "usd",
+  "status": "requires_payment_method",
+  "description": "Pro Plan",
+  "charge_id": null,
+  "created_at": 1700000000.0
+}</pre>
+</div>
+
+<div class="card">
+<h3><span class="method post">POST</span> <span class="url">/v1/payment_intents/:id/confirm</span></h3>
+<p>Confirm a payment intent with card details. Creates a charge automatically.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>source</td><td>object</td><td><span class="optional">optional</span></td><td>Card details: <code>{"number": "4242..."}</code></td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/payment_intents/pi_def456/confirm \
+  -H "Authorization: Bearer sk_test_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"source": {"number": "4242424242424242"}}'</pre>
+<p>Status changes to <code>succeeded</code> or <code>failed</code> depending on the card.</p>
+</div>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/payment_intents/:id</span></h3>
+<p>Retrieve a payment intent by ID.</p>
+<pre>curl http://localhost:5000/v1/payment_intents/pi_def456 \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+</div>
+
+<!-- ============ CUSTOMERS ============ -->
+<h2 id="customers">Customers</h2>
+
+<div class="card">
+<h3><span class="method post">POST</span> <span class="url">/v1/customers</span></h3>
+<p>Create a customer to associate with charges.</p>
+<table class="param-table">
+<tr><th>Parameter</th><th>Type</th><th></th><th>Description</th></tr>
+<tr><td>name</td><td>string</td><td><span class="optional">optional</span></td><td>Customer name</td></tr>
+<tr><td>email</td><td>string</td><td><span class="optional">optional</span></td><td>Customer email</td></tr>
+</table>
+<pre>curl http://localhost:5000/v1/customers \
+  -H "Authorization: Bearer sk_test_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Jane Doe", "email": "jane@example.com"}'</pre>
+<p><strong>Response (201):</strong></p>
+<pre>{
+  "id": "cus_abc123...",
+  "name": "Jane Doe",
+  "email": "jane@example.com",
+  "created_at": 1700000000.0
+}</pre>
+</div>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/customers</span></h3>
+<p>List all customers.</p>
+<pre>curl http://localhost:5000/v1/customers \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+</div>
+
+<!-- ============ BALANCE ============ -->
+<h2 id="balance">Balance</h2>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/balance</span></h3>
+<p>Get your account balance summary.</p>
+<pre>curl http://localhost:5000/v1/balance \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+<p><strong>Response:</strong></p>
+<pre>{
+  "available": 2000,
+  "total_charged": 2500,
+  "total_refunded": 500,
+  "currency": "usd"
+}</pre>
+</div>
+
+<!-- ============ EVENTS ============ -->
+<h2 id="events">Events (Webhooks)</h2>
+
+<div class="card">
+<h3><span class="method get">GET</span> <span class="url">/v1/events</span></h3>
+<p>List webhook events fired for your account.</p>
+<pre>curl http://localhost:5000/v1/events \
+  -H "Authorization: Bearer sk_test_xxx"</pre>
+<p><strong>Event types:</strong></p>
+<ul>
+  <li><code>charge.created</code> &mdash; A charge was created</li>
+  <li><code>charge.succeeded</code> &mdash; A charge succeeded</li>
+  <li><code>refund.created</code> &mdash; A refund was issued</li>
+  <li><code>payment_intent.succeeded</code> &mdash; Payment intent completed</li>
+  <li><code>payment_intent.failed</code> &mdash; Payment intent failed</li>
+</ul>
+<p>Set your webhook URL in the <a href="/dashboard">Dashboard</a>. Events are POSTed as JSON to your URL.</p>
+<p><strong>Webhook payload:</strong></p>
+<pre>{
+  "id": "evt_abc123...",
+  "type": "charge.succeeded",
+  "data": { ... charge object ... }
+}</pre>
+</div>
+
+<!-- ============ CHECKOUT ============ -->
+<h2 id="checkout">Hosted Checkout</h2>
+
+<div class="card">
+<p>Redirect your customer to the hosted checkout page to collect payment for a payment intent.</p>
+<pre>http://localhost:5000/checkout/{payment_intent_id}</pre>
+<p><strong>Flow:</strong></p>
+<ol>
+  <li>Create a payment intent via <code>POST /v1/payment_intents</code></li>
+  <li>Redirect your customer to <code>/checkout/{pi_id}</code></li>
+  <li>Customer enters card details and pays</li>
+  <li>Webhook fires with the result</li>
+</ol>
+</div>
+
+<!-- ============ TEST CARDS ============ -->
+<h2 id="test-cards">Test Cards</h2>
+
+<div class="card">
+<table class="param-table">
+<tr><th>Number</th><th>Brand</th><th>Result</th></tr>
+<tr><td>4242424242424242</td><td>Visa</td><td><span class="badge badge-green">Success</span></td></tr>
+<tr><td>5555555555554444</td><td>Mastercard</td><td><span class="badge badge-green">Success</span></td></tr>
+<tr><td>378282246310005</td><td>Amex</td><td><span class="badge badge-green">Success</span></td></tr>
+<tr><td>4000000000000002</td><td>Visa</td><td><span class="badge badge-red">Declined</span></td></tr>
+</table>
+<p>Any other card number with 13+ digits will succeed with brand <code>unknown</code>.</p>
+</div>
+
+<!-- ============ ERRORS ============ -->
+<h2 id="errors">Errors</h2>
+
+<div class="card">
+<p>Errors return a JSON object with an <code>error</code> field:</p>
+<pre>{
+  "error": {
+    "message": "amount must be a positive integer (cents)",
+    "type": "invalid_request"
+  }
+}</pre>
+<table class="param-table">
+<tr><th>HTTP Code</th><th>Type</th><th>Meaning</th></tr>
+<tr><td>400</td><td>invalid_request</td><td>Bad or missing parameters</td></tr>
+<tr><td>401</td><td>authentication_error</td><td>Missing or invalid API key</td></tr>
+<tr><td>404</td><td>invalid_request</td><td>Resource not found</td></tr>
+</table>
+</div>
+
+</body>
+</html>

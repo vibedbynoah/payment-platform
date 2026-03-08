@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html>
+<head><title>Dashboard - PayGate</title>
+<style>
+body{font-family:sans-serif;max-width:900px;margin:30px auto;padding:0 20px;background:#f5f5f5}
+nav{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #ddd;margin-bottom:20px}
+nav a{color:#333;text-decoration:none}
+.card{background:#fff;padding:20px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.1);margin-bottom:20px}
+h2{margin-top:0}
+.stats{display:flex;gap:20px}
+.stat{flex:1;background:#fff;padding:20px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.1);text-align:center}
+.stat .num{font-size:28px;font-weight:700}
+.stat .label{color:#666;font-size:13px;margin-top:4px}
+.key{background:#f0f0f0;padding:8px 12px;border-radius:4px;font-family:monospace;font-size:13px;word-break:break-all;margin:6px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #eee}
+th{font-weight:600;color:#666;font-size:12px;text-transform:uppercase}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.badge-succeeded{background:#d4edda;color:#155724}
+.badge-failed{background:#f8d7da;color:#721c24}
+.badge-pending{background:#fff3cd;color:#856404}
+.badge-refunded{background:#cce5ff;color:#004085}
+input[type=text]{padding:8px;border:1px solid #ccc;border-radius:4px;width:300px}
+button{padding:8px 16px;background:#333;color:#fff;border:none;border-radius:4px;cursor:pointer}
+button:hover{background:#555}
+</style>
+</head>
+<body>
+<nav>
+  <strong>PayGate</strong>
+  <span>{{ merchant["name"] }} | <a href="/logout">Logout</a></span>
+</nav>
+
+<div class="stats">
+  <div class="stat">
+    <div class="num">${{ "%.2f"|format(balance["total"] / 100) }}</div>
+    <div class="label">Total Charged</div>
+  </div>
+  <div class="stat">
+    <div class="num">${{ "%.2f"|format(balance["refunded"] / 100) }}</div>
+    <div class="label">Total Refunded</div>
+  </div>
+  <div class="stat">
+    <div class="num">${{ "%.2f"|format((balance["total"] - balance["refunded"]) / 100) }}</div>
+    <div class="label">Net Balance</div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:20px">
+  <h2>API Keys</h2>
+  <p style="font-size:13px;color:#666">Use these keys to authenticate API requests.</p>
+  <strong>Live Key</strong>
+  <div class="key">{{ merchant["api_key_live"] }}</div>
+  <strong>Test Key</strong>
+  <div class="key">{{ merchant["api_key_test"] }}</div>
+</div>
+
+<div class="card">
+  <h2>Webhook URL</h2>
+  <form method="POST" action="/dashboard/webhook" style="display:flex;gap:8px;align-items:center">
+    <input type="text" name="webhook_url" value="{{ merchant['webhook_url'] or '' }}" placeholder="https://example.com/webhook">
+    <button type="submit">Save</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Recent Charges</h2>
+  {% if charges %}
+  <table>
+    <tr><th>ID</th><th>Amount</th><th>Status</th><th>Card</th><th>Description</th></tr>
+    {% for c in charges %}
+    <tr>
+      <td style="font-family:monospace;font-size:12px">{{ c["id"][:20] }}...</td>
+      <td>${{ "%.2f"|format(c["amount"] / 100) }} {{ c["currency"]|upper }}</td>
+      <td><span class="badge badge-{{ c['status'] }}">{{ c["status"] }}</span></td>
+      <td>{{ c["card_brand"] or "" }} {{ c["card_last4"] or "" }}</td>
+      <td>{{ c["description"] or "" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p style="color:#666">No charges yet. Use the API to create one.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Quick API Reference</h2>
+  <pre style="background:#f0f0f0;padding:12px;border-radius:4px;font-size:13px;overflow-x:auto">
+# Create a charge
+curl http://localhost:5000/v1/charges \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": 2000, "currency": "usd", "source": {"number": "4242424242424242"}, "description": "Test charge"}'
+
+# Create a payment intent
+curl http://localhost:5000/v1/payment_intents \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": 5000, "currency": "usd"}'
+
+# Check balance
+curl http://localhost:5000/v1/balance \
+  -H "Authorization: Bearer YOUR_API_KEY"
+
+# Create a refund
+curl http://localhost:5000/v1/refunds \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"charge": "ch_xxxx"}'
+  </pre>
+</div>
+</body>
+</html>
