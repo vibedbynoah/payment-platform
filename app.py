@@ -1,32 +1,168 @@
 import json
 import hashlib
+import hmac
+import os
+import re
+import time
 import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
+import stripe
 from flask import Flask, request, jsonify, render_template, session, redirect, url_for, g
-from models import get_db, init_db, gen_id, gen_api_key, now
+from models import get_db, close_db, init_db, gen_id, gen_api_key, now, get_charge_by_id
+import models as _models
+
+# Load .env file manually (no extra dependency)
+_env_path = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(_env_path):
+    with open(_env_path) as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if _line and not _line.startswith("#") and "=" in _line:
+                _k, _v = _line.split("=", 1)
+                os.environ.setdefault(_k.strip(), _v.strip())
+
+stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
 
 app = Flask(__name__)
-app.secret_key = "change-me-in-production-" + gen_id("sk")
+app.config['MAX_CONTENT_LENGTH'] = 1 * 1024 * 1024  # 1 MB request body limit
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
+_app_start_time = time.time()
+
+# Simple RFC-compliant email pattern (local@domain.tld), max 254 chars
+_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+# ---------------------------------------------------------------------------
+# Webhook executor (max 4 background threads)
+# ---------------------------------------------------------------------------
+_webhook_executor = ThreadPoolExecutor(max_workers=4)
+
+# ---------------------------------------------------------------------------
+# Merchant API-key LRU cache (max 100 entries)
+# ---------------------------------------------------------------------------
+_api_key_cache: OrderedDict = OrderedDict()
+_api_key_cache_lock = threading.Lock()
+_API_KEY_CACHE_MAX = 100
+
+
+def _cache_get(api_key):
+    with _api_key_cache_lock:
+        if api_key in _api_key_cache:
+            _api_key_cache.move_to_end(api_key)
+            return _api_key_cache[api_key]
+    return None
+
+
+def _cache_put(api_key, merchant):
+    with _api_key_cache_lock:
+        if api_key in _api_key_cache:
+            _api_key_cache.move_to_end(api_key)
+        else:
+            if len(_api_key_cache) >= _API_KEY_CACHE_MAX:
+                _api_key_cache.popitem(last=False)
+        _api_key_cache[api_key] = merchant
+
+
+def _cache_invalidate_merchant(merchant_id):
+    """Remove all cached entries that belong to a given merchant."""
+    with _api_key_cache_lock:
+        evict = [k for k, v in _api_key_cache.items()
+                 if v is not None and v["id"] == merchant_id]
+        for k in evict:
+            del _api_key_cache[k]
+
+
+def _get_or_create_secret_key():
+    """Return secret key from env var, or a stable value persisted in the DB."""
+    env_key = os.environ.get("FLASK_SECRET_KEY", "")
+    if env_key:
+        return env_key
+    import sqlite3 as _s3
+    db = _s3.connect(_models.DB_PATH)
+    db.row_factory = _s3.Row
+    row = db.execute("SELECT value FROM app_config WHERE key='secret_key'").fetchone()
+    if row:
+        key = row["value"]
+        db.close()
+        return key
+    key = gen_id("sk")
+    db.execute(
+        "INSERT INTO app_config (key, value) VALUES ('secret_key', ?)", (key,)
+    )
+    db.commit()
+    db.close()
+    return key
+
+
+# Ensure app_config table exists before reading the key (use raw conn, not pool)
+import sqlite3 as _sqlite3
+_init_conn = _sqlite3.connect(_models.DB_PATH)
+_init_conn.execute(
+    "CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+)
+_init_conn.commit()
+_init_conn.close()
+del _init_conn
+
+app.secret_key = _get_or_create_secret_key()
+
+
+@app.teardown_appcontext
+def teardown_db(exc):
+    close_db()
+
+
+def stripe_configured():
+    return bool(stripe.api_key and not stripe.api_key.startswith("sk_test_PASTE"))
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def hash_pw(pw):
-    return hashlib.sha256(pw.encode()).hexdigest()
+    """Hash a password using PBKDF2-HMAC-SHA256 (100k iterations).
+    Output is prefixed with 'pbkdf2:' so it can be distinguished from
+    legacy SHA256 hashes stored without a prefix.
+    """
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 100_000)
+    return f"pbkdf2:{salt}:{dk.hex()}"
+
+
+def verify_pw(pw, stored_hash):
+    """Verify a password against a stored hash.
+    Supports both new PBKDF2 hashes (prefix 'pbkdf2:') and legacy
+    plain SHA256 hashes (no prefix) for zero-downtime migration.
+    """
+    if stored_hash.startswith("pbkdf2:"):
+        _, salt, dk_hex = stored_hash.split(":", 2)
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 100_000)
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    # Legacy SHA256 path
+    return hmac.compare_digest(
+        hashlib.sha256(pw.encode()).hexdigest(), stored_hash
+    )
 
 
 def merchant_from_api_key(api_key):
+    cached = _cache_get(api_key)
+    if cached is not None:
+        return cached
     db = get_db()
     row = db.execute(
         "SELECT * FROM merchants WHERE api_key_live=? OR api_key_test=?",
         (api_key, api_key),
     ).fetchone()
-    db.close()
-    return row
+    # Store as dict so cache entries remain usable after connection closes
+    merchant = dict(row) if row else None
+    _cache_put(api_key, merchant)
+    return merchant
 
 
 def require_api_key(f):
@@ -52,7 +188,7 @@ def row_to_dict(row):
 
 
 def fire_webhook(merchant_id, event_type, data):
-    """Send webhook in background thread."""
+    """Persist webhook event and deliver asynchronously via thread pool."""
     db = get_db()
     merchant = db.execute("SELECT * FROM merchants WHERE id=?", (merchant_id,)).fetchone()
     event_id = gen_id("evt")
@@ -63,26 +199,24 @@ def fire_webhook(merchant_id, event_type, data):
     db.commit()
 
     if not merchant or not merchant["webhook_url"]:
-        db.close()
         return
 
     webhook_url = merchant["webhook_url"]
-    db.close()
-
     payload = json.dumps({"id": event_id, "type": event_type, "data": data}).encode()
 
     def send():
         try:
             req = Request(webhook_url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
             urlopen(req, timeout=10)
-            db2 = get_db()
+            import sqlite3 as _sqlite3
+            db2 = _sqlite3.connect(_models.DB_PATH)
             db2.execute("UPDATE webhook_events SET delivered=1 WHERE id=?", (event_id,))
             db2.commit()
             db2.close()
         except (URLError, Exception):
             pass
 
-    threading.Thread(target=send, daemon=True).start()
+    _webhook_executor.submit(send)
 
 
 VALID_CARD_NUMBERS = {
@@ -122,20 +256,47 @@ def create_charge():
 
     if not amount or not isinstance(amount, int) or amount <= 0:
         return jsonify({"error": {"message": "amount must be a positive integer (cents)", "type": "invalid_request"}}), 400
+    if amount > 99999999:
+        return jsonify({"error": {"message": "amount exceeds maximum allowed value (99999999 cents)", "type": "invalid_request"}}), 400
 
-    card_number = source.get("number", "4242424242424242") if isinstance(source, dict) else "4242424242424242"
-    brand, last4, status = simulate_card(card_number)
+    if stripe_configured():
+        # --- Real Stripe ---
+        try:
+            token = data.get("token")  # Stripe.js token (tok_xxx)
+            if not token:
+                return jsonify({"error": {"message": "token is required (use Stripe.js to tokenize card details)", "type": "invalid_request"}}), 400
+            sc = stripe.Charge.create(
+                amount=amount,
+                currency=currency,
+                source=token,
+                description=description,
+                metadata=data.get("metadata", {}),
+            )
+            status = "succeeded" if sc.status == "succeeded" else "failed"
+            brand = sc.payment_method_details.card.brand if sc.payment_method_details else "unknown"
+            last4 = sc.payment_method_details.card.last4 if sc.payment_method_details else "????"
+            stripe_charge_id = sc.id
+        except stripe.CardError as e:
+            status, brand, last4, stripe_charge_id = "failed", "unknown", "????", None
+            err = e.error
+            return jsonify({"error": {"message": err.message, "type": "card_error", "code": err.code}}), 402
+        except stripe.StripeError as e:
+            return jsonify({"error": {"message": str(e), "type": "stripe_error"}}), 400
+    else:
+        # --- Simulated (no Stripe key) ---
+        card_number = source.get("number", "4242424242424242") if isinstance(source, dict) else "4242424242424242"
+        brand, last4, status = simulate_card(card_number)
+        stripe_charge_id = None
 
     charge_id = gen_id("ch")
     db = get_db()
     db.execute(
-        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, metadata, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (charge_id, g.merchant["id"], customer_id, amount, currency, status, description, last4, brand, metadata, now()),
+        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, metadata, stripe_charge_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (charge_id, g.merchant["id"], customer_id, amount, currency, status, description, last4, brand, metadata, stripe_charge_id, now()),
     )
     db.commit()
 
     charge = row_to_dict(db.execute("SELECT * FROM charges WHERE id=?", (charge_id,)).fetchone())
-    db.close()
 
     fire_webhook(g.merchant["id"], "charge.created", charge)
     if status == "succeeded":
@@ -153,7 +314,6 @@ def list_charges():
         "SELECT * FROM charges WHERE merchant_id=? ORDER BY created_at DESC LIMIT ?",
         (g.merchant["id"], limit),
     ).fetchall()
-    db.close()
     return jsonify({"data": [dict(r) for r in rows], "count": len(rows)})
 
 
@@ -162,7 +322,6 @@ def list_charges():
 def get_charge(charge_id):
     db = get_db()
     charge = db.execute("SELECT * FROM charges WHERE id=? AND merchant_id=?", (charge_id, g.merchant["id"])).fetchone()
-    db.close()
     if not charge:
         return jsonify({"error": {"message": "Charge not found", "type": "invalid_request"}}), 404
     return jsonify(dict(charge))
@@ -184,18 +343,29 @@ def create_refund():
     db = get_db()
     charge = db.execute("SELECT * FROM charges WHERE id=? AND merchant_id=?", (charge_id, g.merchant["id"])).fetchone()
     if not charge:
-        db.close()
         return jsonify({"error": {"message": "Charge not found", "type": "invalid_request"}}), 404
 
     if charge["status"] != "succeeded":
-        db.close()
         return jsonify({"error": {"message": "Charge has not succeeded", "type": "invalid_request"}}), 400
 
+    remaining = charge["amount"] - charge["refunded_amount"]
     if amount is None:
-        amount = charge["amount"] - charge["refunded_amount"]
-    if amount <= 0 or amount > (charge["amount"] - charge["refunded_amount"]):
-        db.close()
+        amount = remaining
+    if amount <= 0:
         return jsonify({"error": {"message": "Invalid refund amount", "type": "invalid_request"}}), 400
+    if amount > remaining:
+        return jsonify({"error": {"message": "Refund exceeds remaining balance", "type": "invalid_request"}}), 400
+
+    # If Stripe is configured and this charge has a stripe_charge_id, refund via Stripe
+    if stripe_configured() and charge["stripe_charge_id"]:
+        try:
+            stripe.Refund.create(
+                charge=charge["stripe_charge_id"],
+                amount=amount,
+                reason="requested_by_customer",
+            )
+        except stripe.StripeError as e:
+            return jsonify({"error": {"message": str(e), "type": "stripe_error"}}), 400
 
     refund_id = gen_id("re")
     db.execute(
@@ -210,7 +380,6 @@ def create_refund():
     )
     db.commit()
     refund = row_to_dict(db.execute("SELECT * FROM refunds WHERE id=?", (refund_id,)).fetchone())
-    db.close()
 
     fire_webhook(g.merchant["id"], "refund.created", refund)
     return jsonify(refund), 201
@@ -225,7 +394,6 @@ def list_refunds():
         "SELECT * FROM refunds WHERE merchant_id=? ORDER BY created_at DESC LIMIT ?",
         (g.merchant["id"], limit),
     ).fetchall()
-    db.close()
     return jsonify({"data": [dict(r) for r in rows], "count": len(rows)})
 
 
@@ -252,7 +420,6 @@ def create_payment_intent():
     )
     db.commit()
     pi = row_to_dict(db.execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone())
-    db.close()
     return jsonify(pi), 201
 
 
@@ -263,27 +430,48 @@ def confirm_payment_intent(pi_id):
     db = get_db()
     pi = db.execute("SELECT * FROM payment_intents WHERE id=? AND merchant_id=?", (pi_id, g.merchant["id"])).fetchone()
     if not pi:
-        db.close()
         return jsonify({"error": {"message": "PaymentIntent not found", "type": "invalid_request"}}), 404
 
     if pi["status"] not in ("requires_payment_method", "requires_confirmation"):
-        db.close()
         return jsonify({"error": {"message": f"Cannot confirm intent in status {pi['status']}", "type": "invalid_request"}}), 400
 
-    source = data.get("source", {})
-    card_number = source.get("number", "4242424242424242") if isinstance(source, dict) else "4242424242424242"
-    brand, last4, charge_status = simulate_card(card_number)
+    if stripe_configured():
+        # --- Real Stripe PaymentIntent ---
+        try:
+            token = data.get("token")
+            if not token:
+                return jsonify({"error": {"message": "token is required (use Stripe.js to tokenize card details)", "type": "invalid_request"}}), 400
+            sc = stripe.Charge.create(
+                amount=pi["amount"],
+                currency=pi["currency"],
+                source=token,
+                description=pi["description"] or "",
+                metadata={"payment_intent": pi_id},
+            )
+            charge_status = "succeeded" if sc.status == "succeeded" else "failed"
+            brand = sc.payment_method_details.card.brand if sc.payment_method_details else "unknown"
+            last4 = sc.payment_method_details.card.last4 if sc.payment_method_details else "????"
+            stripe_charge_id = sc.id
+        except stripe.CardError as e:
+            return jsonify({"error": {"message": e.error.message, "type": "card_error", "code": e.error.code}}), 402
+        except stripe.StripeError as e:
+            return jsonify({"error": {"message": str(e), "type": "stripe_error"}}), 400
+    else:
+        # --- Simulated ---
+        source = data.get("source", {})
+        card_number = source.get("number", "4242424242424242") if isinstance(source, dict) else "4242424242424242"
+        brand, last4, charge_status = simulate_card(card_number)
+        stripe_charge_id = None
 
     charge_id = gen_id("ch")
     db.execute(
-        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (charge_id, g.merchant["id"], pi["customer_id"], pi["amount"], pi["currency"], charge_status, pi["description"], last4, brand, now()),
+        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, stripe_charge_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (charge_id, g.merchant["id"], pi["customer_id"], pi["amount"], pi["currency"], charge_status, pi["description"], last4, brand, stripe_charge_id, now()),
     )
     pi_status = "succeeded" if charge_status == "succeeded" else "failed"
     db.execute("UPDATE payment_intents SET status=?, charge_id=? WHERE id=?", (pi_status, charge_id, pi_id))
     db.commit()
     pi = row_to_dict(db.execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone())
-    db.close()
 
     fire_webhook(g.merchant["id"], "payment_intent.succeeded" if pi_status == "succeeded" else "payment_intent.failed", pi)
     return jsonify(pi)
@@ -294,7 +482,6 @@ def confirm_payment_intent(pi_id):
 def get_payment_intent(pi_id):
     db = get_db()
     pi = db.execute("SELECT * FROM payment_intents WHERE id=? AND merchant_id=?", (pi_id, g.merchant["id"])).fetchone()
-    db.close()
     if not pi:
         return jsonify({"error": {"message": "PaymentIntent not found", "type": "invalid_request"}}), 404
     return jsonify(dict(pi))
@@ -314,7 +501,6 @@ def create_customer():
     )
     db.commit()
     cust = row_to_dict(db.execute("SELECT * FROM customers WHERE id=?", (cust_id,)).fetchone())
-    db.close()
     return jsonify(cust), 201
 
 
@@ -327,7 +513,6 @@ def list_customers():
         "SELECT * FROM customers WHERE merchant_id=? ORDER BY created_at DESC LIMIT ?",
         (g.merchant["id"], limit),
     ).fetchall()
-    db.close()
     return jsonify({"data": [dict(r) for r in rows], "count": len(rows)})
 
 
@@ -342,7 +527,6 @@ def list_events():
         "SELECT * FROM webhook_events WHERE merchant_id=? ORDER BY created_at DESC LIMIT ?",
         (g.merchant["id"], limit),
     ).fetchall()
-    db.close()
     return jsonify({"data": [dict(r) for r in rows], "count": len(rows)})
 
 
@@ -357,7 +541,6 @@ def get_balance():
         "COALESCE(SUM(refunded_amount),0) as refunded FROM charges WHERE merchant_id=?",
         (g.merchant["id"],),
     ).fetchone()
-    db.close()
     return jsonify({
         "available": row["total"] - row["refunded"],
         "total_charged": row["total"],
@@ -391,10 +574,11 @@ def register_page():
     password = request.form.get("password", "")
     if not name or not email or not password:
         return render_template("register.html", error="All fields are required.")
+    if len(email) > 254 or not _EMAIL_RE.match(email):
+        return render_template("register.html", error="Invalid email address.")
     db = get_db()
     existing = db.execute("SELECT id FROM merchants WHERE email=?", (email,)).fetchone()
     if existing:
-        db.close()
         return render_template("register.html", error="Email already registered.")
     mid = gen_id("merch")
     ak_live = gen_api_key("live")
@@ -404,7 +588,6 @@ def register_page():
         (mid, name, email, hash_pw(password), ak_live, ak_test, now()),
     )
     db.commit()
-    db.close()
     session["merchant_id"] = mid
     return redirect(url_for("dashboard"))
 
@@ -416,10 +599,16 @@ def login_page():
     email = request.form.get("email", "").strip()
     password = request.form.get("password", "")
     db = get_db()
-    merchant = db.execute("SELECT * FROM merchants WHERE email=? AND password_hash=?", (email, hash_pw(password))).fetchone()
-    db.close()
-    if not merchant:
+    merchant = db.execute("SELECT * FROM merchants WHERE email=?", (email,)).fetchone()
+    if not merchant or not verify_pw(password, merchant["password_hash"]):
         return render_template("login.html", error="Invalid credentials.")
+    # Opportunistically upgrade legacy SHA256 hashes to PBKDF2 on successful login
+    if not merchant["password_hash"].startswith("pbkdf2:"):
+        db.execute(
+            "UPDATE merchants SET password_hash=? WHERE id=?",
+            (hash_pw(password), merchant["id"]),
+        )
+        db.commit()
     session["merchant_id"] = merchant["id"]
     return redirect(url_for("dashboard"))
 
@@ -445,7 +634,6 @@ def dashboard():
         "COALESCE(SUM(refunded_amount),0) as refunded FROM charges WHERE merchant_id=?",
         (session["merchant_id"],),
     ).fetchone()
-    db.close()
     return render_template("dashboard.html", merchant=merchant, charges=charges, balance=bal)
 
 
@@ -457,7 +645,7 @@ def set_webhook():
     db = get_db()
     db.execute("UPDATE merchants SET webhook_url=? WHERE id=?", (url or None, session["merchant_id"]))
     db.commit()
-    db.close()
+    _cache_invalidate_merchant(session["merchant_id"])
     return redirect(url_for("dashboard"))
 
 
@@ -468,31 +656,89 @@ def checkout(pi_id):
     db = get_db()
     pi = db.execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone()
     if not pi:
-        db.close()
         return "Payment not found", 404
     merchant = db.execute("SELECT name FROM merchants WHERE id=?", (pi["merchant_id"],)).fetchone()
 
-    if request.method == "GET":
-        db.close()
-        return render_template("checkout.html", pi=pi, merchant=merchant, result=None)
+    use_stripe = stripe_configured()
+    stripe_pub_key = os.environ.get("STRIPE_PUBLISHABLE_KEY", "")
 
-    card_number = request.form.get("card_number", "").replace(" ", "")
-    brand, last4, charge_status = simulate_card(card_number)
+    if request.method == "GET":
+        return render_template("checkout.html", pi=pi, merchant=merchant, result=None, use_stripe=use_stripe, stripe_pub_key=stripe_pub_key)
+
+    if use_stripe:
+        # Token comes from Stripe.js on the frontend
+        token = request.form.get("stripeToken", "")
+        if not token:
+            return render_template("checkout.html", pi=pi, merchant=merchant, result="Payment failed — no card token.", use_stripe=use_stripe, stripe_pub_key=stripe_pub_key)
+        try:
+            sc = stripe.Charge.create(
+                amount=pi["amount"],
+                currency=pi["currency"],
+                source=token,
+                description=pi["description"] or f"Payment {pi_id}",
+            )
+            charge_status = "succeeded" if sc.status == "succeeded" else "failed"
+            brand = sc.payment_method_details.card.brand if sc.payment_method_details else "unknown"
+            last4 = sc.payment_method_details.card.last4 if sc.payment_method_details else "????"
+            stripe_charge_id = sc.id
+        except stripe.CardError as e:
+            return render_template("checkout.html", pi=pi, merchant=merchant, result=f"Card declined: {e.error.message}", use_stripe=use_stripe, stripe_pub_key=stripe_pub_key)
+        except stripe.StripeError as e:
+            return render_template("checkout.html", pi=pi, merchant=merchant, result=f"Payment error: {e}", use_stripe=use_stripe, stripe_pub_key=stripe_pub_key)
+    else:
+        card_number = request.form.get("card_number", "").replace(" ", "")
+        brand, last4, charge_status = simulate_card(card_number)
+        stripe_charge_id = None
 
     charge_id = gen_id("ch")
     db.execute(
-        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (charge_id, pi["merchant_id"], pi["customer_id"], pi["amount"], pi["currency"], charge_status, pi["description"], last4, brand, now()),
+        "INSERT INTO charges (id, merchant_id, customer_id, amount, currency, status, description, card_last4, card_brand, stripe_charge_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (charge_id, pi["merchant_id"], pi["customer_id"], pi["amount"], pi["currency"], charge_status, pi["description"], last4, brand, stripe_charge_id, now()),
     )
     pi_status = "succeeded" if charge_status == "succeeded" else "failed"
     db.execute("UPDATE payment_intents SET status=?, charge_id=? WHERE id=?", (pi_status, charge_id, pi_id))
     db.commit()
-    db.close()
 
     fire_webhook(pi["merchant_id"], f"payment_intent.{pi_status}", dict(pi))
     result = "Payment successful!" if pi_status == "succeeded" else "Payment failed. Try again."
-    pi = get_db().execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone()
-    return render_template("checkout.html", pi=pi, merchant=merchant, result=result)
+    pi = db.execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone()
+    return render_template("checkout.html", pi=pi, merchant=merchant, result=result, use_stripe=use_stripe, stripe_pub_key=stripe_pub_key)
+
+
+# ---------------------------------------------------------------------------
+# Health & CORS
+# ---------------------------------------------------------------------------
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "uptime_seconds": int(time.time() - _app_start_time),
+        "stripe_configured": stripe_configured(),
+    })
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Error handlers
+# ---------------------------------------------------------------------------
+
+@app.errorhandler(413)
+def request_entity_too_large(e):
+    return jsonify({"error": "Request body too large"}), 413
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(e):
+    app.logger.exception("Unhandled exception: %s", e)
+    return jsonify({"error": "Internal server error"}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -504,4 +750,9 @@ if __name__ == "__main__":
     print("Payment platform running on http://localhost:5000")
     print("API base: http://localhost:5000/v1/")
     print("Dashboard: http://localhost:5000/dashboard")
+    if stripe_configured():
+        print("Stripe: LIVE — real payments enabled")
+    else:
+        print("Stripe: NOT CONFIGURED — running in simulation mode")
+        print("  To enable real payments, set STRIPE_SECRET_KEY in .env")
     app.run(debug=True, port=5000)

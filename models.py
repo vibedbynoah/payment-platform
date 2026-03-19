@@ -1,21 +1,39 @@
 import sqlite3
 import os
 import secrets
+import threading
 import time
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "payments.db")
 
+_thread_local = threading.local()
+
 
 def get_db():
+    """Return a thread-local SQLite connection, creating one if needed."""
+    conn = getattr(_thread_local, "conn", None)
+    if conn is None:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _thread_local.conn = conn
+    return conn
+
+
+def close_db():
+    """Close the thread-local connection, if open."""
+    conn = getattr(_thread_local, "conn", None)
+    if conn is not None:
+        conn.close()
+        _thread_local.conn = None
+
+
+def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    return conn
-
-
-def init_db():
-    conn = get_db()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS merchants (
             id TEXT PRIMARY KEY,
@@ -49,6 +67,7 @@ def init_db():
             card_brand TEXT,
             refunded_amount INTEGER NOT NULL DEFAULT 0,
             metadata TEXT,
+            stripe_charge_id TEXT,
             created_at REAL NOT NULL,
             FOREIGN KEY (merchant_id) REFERENCES merchants(id)
         );
@@ -89,6 +108,11 @@ def init_db():
             FOREIGN KEY (merchant_id) REFERENCES merchants(id)
         );
     """)
+    # Migrate: add stripe_charge_id column if missing
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(charges)").fetchall()]
+    if "stripe_charge_id" not in cols:
+        conn.execute("ALTER TABLE charges ADD COLUMN stripe_charge_id TEXT")
+
     conn.commit()
     conn.close()
 
@@ -103,3 +127,12 @@ def gen_api_key(mode):
 
 def now():
     return time.time()
+
+
+def get_charge_by_id(charge_id, merchant_id):
+    """Fetch a charge by ID, scoped to the owning merchant (ownership check)."""
+    conn = get_db()
+    return conn.execute(
+        "SELECT * FROM charges WHERE id=? AND merchant_id=?",
+        (charge_id, merchant_id),
+    ).fetchone()
