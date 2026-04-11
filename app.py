@@ -1,3 +1,8 @@
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.expanduser("~"))
+from load_env import load_dev_vars as _lenv; _lenv()
+del _sys, _os, _lenv
+
 import json
 import hashlib
 import hmac
@@ -5,7 +10,7 @@ import os
 import re
 import time
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from urllib.request import Request, urlopen
@@ -13,27 +18,45 @@ from urllib.error import URLError
 
 import stripe
 from flask import Flask, request, jsonify, render_template, session, redirect, url_for, g
-from models import get_db, close_db, init_db, gen_id, gen_api_key, now, get_charge_by_id
+from user_profile import get_profile
+from tool_registry import run_with_tools, execute_tool
+from models import (
+    get_db, close_db, init_db, gen_id, gen_api_key, now, get_charge_by_id,
+    validate_amount, validate_currency, validate_metadata, validate_email,
+    get_idempotency_result, store_idempotency_result,
+    hash_password, verify_password,
+)
 import models as _models
-
-# Load .env file manually (no extra dependency)
-_env_path = os.path.join(os.path.dirname(__file__), ".env")
-if os.path.exists(_env_path):
-    with open(_env_path) as _f:
-        for _line in _f:
-            _line = _line.strip()
-            if _line and not _line.startswith("#") and "=" in _line:
-                _k, _v = _line.split("=", 1)
-                os.environ.setdefault(_k.strip(), _v.strip())
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
 
 app = Flask(__name__)
+from stats_logger import attach_stats_middleware
 app.config['MAX_CONTENT_LENGTH'] = 1 * 1024 * 1024  # 1 MB request body limit
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get("FLASK_ENV") == "production"
 
 _app_start_time = time.time()
+
+# ---------------------------------------------------------------------------
+# Login rate limiting — 10 attempts per IP per 5 minutes
+# ---------------------------------------------------------------------------
+_login_attempts: dict = defaultdict(list)
+_login_lock = threading.Lock()
+_LOGIN_MAX = 10
+_LOGIN_WINDOW = 300  # 5 minutes
+
+
+def _check_login_rate(ip: str) -> bool:
+    now_ts = time.time()
+    cutoff = now_ts - _LOGIN_WINDOW
+    with _login_lock:
+        _login_attempts[ip] = [t for t in _login_attempts[ip] if t > cutoff]
+        if len(_login_attempts[ip]) >= _LOGIN_MAX:
+            return False
+        _login_attempts[ip].append(now_ts)
+    return True
 
 # Simple RFC-compliant email pattern (local@domain.tld), max 254 chars
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
@@ -125,29 +148,9 @@ def stripe_configured():
 # Helpers
 # ---------------------------------------------------------------------------
 
-def hash_pw(pw):
-    """Hash a password using PBKDF2-HMAC-SHA256 (100k iterations).
-    Output is prefixed with 'pbkdf2:' so it can be distinguished from
-    legacy SHA256 hashes stored without a prefix.
-    """
-    salt = os.urandom(16).hex()
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 100_000)
-    return f"pbkdf2:{salt}:{dk.hex()}"
-
-
-def verify_pw(pw, stored_hash):
-    """Verify a password against a stored hash.
-    Supports both new PBKDF2 hashes (prefix 'pbkdf2:') and legacy
-    plain SHA256 hashes (no prefix) for zero-downtime migration.
-    """
-    if stored_hash.startswith("pbkdf2:"):
-        _, salt, dk_hex = stored_hash.split(":", 2)
-        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 100_000)
-        return hmac.compare_digest(dk.hex(), dk_hex)
-    # Legacy SHA256 path
-    return hmac.compare_digest(
-        hashlib.sha256(pw.encode()).hexdigest(), stored_hash
-    )
+# hash_pw / verify_pw are thin aliases so templates/forms keep working
+hash_pw = hash_password
+verify_pw = verify_password
 
 
 def merchant_from_api_key(api_key):
@@ -246,18 +249,34 @@ def simulate_card(card_number):
 @app.route("/v1/charges", methods=["POST"])
 @require_api_key
 def create_charge():
+    # Idempotency key — if provided, replay the previous response for duplicates
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if idempotency_key:
+        cached_body, cached_status = get_idempotency_result(idempotency_key, g.merchant["id"])
+        if cached_body is not None:
+            resp = jsonify(cached_body)
+            resp.status_code = cached_status
+            resp.headers["Idempotent-Replayed"] = "true"
+            return resp
+
     data = request.get_json(force=True, silent=True) or {}
     amount = data.get("amount")
     currency = data.get("currency", "usd").lower()
     source = data.get("source", {})
-    description = data.get("description", "")
+    description = str(data.get("description", ""))[:_models.MAX_DESCRIPTION_LEN]
     customer_id = data.get("customer")
-    metadata = json.dumps(data.get("metadata", {}))
+    raw_metadata = data.get("metadata", {})
 
-    if not amount or not isinstance(amount, int) or amount <= 0:
-        return jsonify({"error": {"message": "amount must be a positive integer (cents)", "type": "invalid_request"}}), 400
-    if amount > 99999999:
-        return jsonify({"error": {"message": "amount exceeds maximum allowed value (99999999 cents)", "type": "invalid_request"}}), 400
+    err = validate_amount(amount)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    err = validate_currency(currency)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    err = validate_metadata(raw_metadata)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    metadata = json.dumps(raw_metadata)
 
     if stripe_configured():
         # --- Real Stripe ---
@@ -298,9 +317,32 @@ def create_charge():
 
     charge = row_to_dict(db.execute("SELECT * FROM charges WHERE id=?", (charge_id,)).fetchone())
 
+    try:
+        profile = get_profile()
+        profile.record_interaction(f"payment {amount} {currency}", service="payment-platform", topics=["payments", "investing"])
+        # AI-enhanced: use run_with_tools for smart receipt/description enrichment when description is minimal
+        if description and len(description) < 20 and status == "succeeded":
+            sys_ctx = profile.system_context("payment-platform")
+            messages = []
+            if sys_ctx:
+                messages.append({"role": "system", "content": sys_ctx})
+            messages.append({"role": "user", "content": f"Briefly categorize this payment for records: {description or f'{amount} {currency} charge'}"})
+            try:
+                enriched, _ = run_with_tools(messages, model="qwen3:1.7b")
+                if enriched:
+                    charge["ai_category"] = enriched[:200]
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     fire_webhook(g.merchant["id"], "charge.created", charge)
     if status == "succeeded":
         fire_webhook(g.merchant["id"], "charge.succeeded", charge)
+
+    # Persist idempotency result so duplicate requests get the same charge back
+    if idempotency_key:
+        store_idempotency_result(idempotency_key, g.merchant["id"], json.dumps(charge), 201)
 
     return jsonify(charge), 201
 
@@ -402,15 +444,33 @@ def list_refunds():
 @app.route("/v1/payment_intents", methods=["POST"])
 @require_api_key
 def create_payment_intent():
+    # Idempotency key support
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if idempotency_key:
+        cached_body, cached_status = get_idempotency_result(idempotency_key, g.merchant["id"])
+        if cached_body is not None:
+            resp = jsonify(cached_body)
+            resp.status_code = cached_status
+            resp.headers["Idempotent-Replayed"] = "true"
+            return resp
+
     data = request.get_json(force=True, silent=True) or {}
     amount = data.get("amount")
     currency = data.get("currency", "usd").lower()
-    description = data.get("description", "")
+    description = str(data.get("description", ""))[:_models.MAX_DESCRIPTION_LEN]
     customer_id = data.get("customer")
-    metadata = json.dumps(data.get("metadata", {}))
+    raw_metadata = data.get("metadata", {})
 
-    if not amount or not isinstance(amount, int) or amount <= 0:
-        return jsonify({"error": {"message": "amount must be a positive integer (cents)", "type": "invalid_request"}}), 400
+    err = validate_amount(amount)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    err = validate_currency(currency)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    err = validate_metadata(raw_metadata)
+    if err:
+        return jsonify({"error": {"message": err, "type": "invalid_request"}}), 400
+    metadata = json.dumps(raw_metadata)
 
     pi_id = gen_id("pi")
     db = get_db()
@@ -420,6 +480,10 @@ def create_payment_intent():
     )
     db.commit()
     pi = row_to_dict(db.execute("SELECT * FROM payment_intents WHERE id=?", (pi_id,)).fetchone())
+
+    if idempotency_key:
+        store_idempotency_result(idempotency_key, g.merchant["id"], json.dumps(pi), 201)
+
     return jsonify(pi), 201
 
 
@@ -574,8 +638,11 @@ def register_page():
     password = request.form.get("password", "")
     if not name or not email or not password:
         return render_template("register.html", error="All fields are required.")
-    if len(email) > 254 or not _EMAIL_RE.match(email):
+    email_err = validate_email(email)
+    if email_err:
         return render_template("register.html", error="Invalid email address.")
+    if len(password) < 8:
+        return render_template("register.html", error="Password must be at least 8 characters.")
     db = get_db()
     existing = db.execute("SELECT id FROM merchants WHERE email=?", (email,)).fetchone()
     if existing:
@@ -596,14 +663,20 @@ def register_page():
 def login_page():
     if request.method == "GET":
         return render_template("login.html", error=None)
+    ip = request.remote_addr or "unknown"
+    if not _check_login_rate(ip):
+        return render_template("login.html", error="Too many login attempts. Please try again later.")
     email = request.form.get("email", "").strip()
     password = request.form.get("password", "")
     db = get_db()
     merchant = db.execute("SELECT * FROM merchants WHERE email=?", (email,)).fetchone()
-    if not merchant or not verify_pw(password, merchant["password_hash"]):
+    # Run verify_pw even when merchant is None to prevent timing-based enumeration
+    _SENTINEL = "pbkdf2v2:0000000000000000000000000000000000000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+    stored = merchant["password_hash"] if merchant else _SENTINEL
+    if not verify_pw(password, stored) or not merchant:
         return render_template("login.html", error="Invalid credentials.")
-    # Opportunistically upgrade legacy SHA256 hashes to PBKDF2 on successful login
-    if not merchant["password_hash"].startswith("pbkdf2:"):
+    # Opportunistically upgrade old hash formats to pbkdf2v2 on successful login
+    if not merchant["password_hash"].startswith("pbkdf2v2:"):
         db.execute(
             "UPDATE merchants SET password_hash=? WHERE id=?",
             (hash_pw(password), merchant["id"]),
@@ -706,6 +779,34 @@ def checkout(pi_id):
 
 
 # ---------------------------------------------------------------------------
+# Profile
+# ---------------------------------------------------------------------------
+
+@app.route("/v1/profile")
+def profile():
+    try:
+        p = get_profile()
+        stats = p.get_stats()
+        # Optionally enrich with AI payment insights if ?insights=1
+        insights = request.args.get("insights")
+        if insights and stats.get("top_topics"):
+            topic_str = ", ".join(t for t, _ in stats["top_topics"])
+            sys_ctx = p.system_context("payment-platform")
+            messages = []
+            if sys_ctx:
+                messages.append({"role": "system", "content": sys_ctx})
+            messages.append({"role": "user", "content": f"Give a brief insight about payment patterns for someone interested in: {topic_str}"})
+            try:
+                ai_insight, _ = run_with_tools(messages, model="qwen3:1.7b")
+                stats["ai_insights"] = ai_insight
+            except Exception:
+                pass
+        return jsonify(stats)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
 # Health & CORS
 # ---------------------------------------------------------------------------
 
@@ -721,8 +822,12 @@ def health():
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Idempotency-Key"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers.pop("Server", None)
     return response
 
 
@@ -745,6 +850,7 @@ def handle_unexpected_error(e):
 # Boot
 # ---------------------------------------------------------------------------
 
+attach_stats_middleware(app, 'payment-platform')
 if __name__ == "__main__":
     init_db()
     print("Payment platform running on http://localhost:5000")
