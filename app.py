@@ -861,4 +861,4 @@ if __name__ == "__main__":
     else:
         print("Stripe: NOT CONFIGURED — running in simulation mode")
         print("  To enable real payments, set STRIPE_SECRET_KEY in .env")
-    app.run(debug=True, port=5000)
+    app.run(debug=False, port=5000)
