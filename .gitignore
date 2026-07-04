@@ -4,3 +4,7 @@ __pycache__/
 .env
 venv/
 *.egg-info/
+*.db
+*.db-shm
+*.db-wal
+server.log
